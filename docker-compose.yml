@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: miafinance-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: miafinance
+      POSTGRES_PASSWORD: miafinance_dev_password
+      POSTGRES_DB: miafinance
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U miafinance -d miafinance"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:
