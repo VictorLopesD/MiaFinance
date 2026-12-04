@@ -17,6 +17,9 @@ import {
   History,
   Lock,
   TicketCheck,
+  AlertTriangle,
+  CalendarClock,
+  X,
 } from "lucide-react";
 import { useApp } from "@/components/providers/AppProvider";
 import { PLANS, type PlanId } from "@/lib/billing/plans";
@@ -63,12 +66,17 @@ export default function ConfiguracoesPage() {
 
   // Assinatura
   const [billingCycle, setBillingCycle] = useState<"monthly" | "yearly">("yearly");
-  const [hasPaymentGateway, setHasPaymentGateway] = useState(false);
   const [activationCode, setActivationCode] = useState("");
   const [billingNotice, setBillingNotice] = useState("");
   const [billingError, setBillingError] = useState("");
   const [redeemingCode, setRedeemingCode] = useState(false);
-  const [selectedPaidHint, setSelectedPaidHint] = useState<PlanId | null>(null);
+  const [downgradeConfirmPlan, setDowngradeConfirmPlan] = useState<PlanId | null>(null);
+
+  const PLAN_RANK: Record<PlanId, number> = {
+    free: 0,
+    essential: 1,
+    pro: 2,
+  };
 
   // Exclusão LGPD
   const [deletePw, setDeletePw] = useState("");
@@ -76,18 +84,11 @@ export default function ConfiguracoesPage() {
   const [deleteError, setDeleteError] = useState("");
 
   async function loadSecurity() {
-    const [secRes, billRes] = await Promise.all([
-      fetch("/api/auth/sessions", { cache: "no-store" }),
-      fetch("/api/billing", { cache: "no-store" }),
-    ]);
-    if (secRes.ok) {
-      const data = await secRes.json();
+    const res = await fetch("/api/auth/sessions", { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
       setSessions(data.sessions || []);
       setAuditLogs(data.auditLogs || []);
-    }
-    if (billRes.ok) {
-      const bData = await billRes.json();
-      setHasPaymentGateway(Boolean(bData.hasPaymentGateway));
     }
   }
 
@@ -199,57 +200,28 @@ export default function ConfiguracoesPage() {
     }
   }
 
-  async function selectPlan(plan: PlanId) {
+  function selectPlan(plan: PlanId) {
     setBillingError("");
     setBillingNotice("");
 
-    if (plan === "free") {
-      if (
-        !window.confirm(
-          "Tem certeza que deseja voltar para o plano Grátis? Recursos dos planos pagos ficarão bloqueados até uma nova assinatura."
-        )
-      ) {
-        return;
-      }
-      const res = await fetch("/api/billing", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "downgrade_free" }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setBillingError(data.error || "Erro ao alterar plano.");
-        return;
-      }
-      await Promise.all([refreshAll(), loadSecurity()]);
-      showToast("Plano alterado para Grátis.");
+    const currentPlan: PlanId = (me?.subscription.plan as PlanId) ?? "free";
+    if (plan === currentPlan) return;
+
+    // Se o plano atual for MAIOR que o clicado → pergunta se deseja regredir
+    if (PLAN_RANK[plan] < PLAN_RANK[currentPlan]) {
+      setDowngradeConfirmPlan(plan);
       return;
     }
 
-    const res = await fetch("/api/billing", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "checkout",
-        plan,
-        billingCycle,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      if (data.requiresPaymentVerification) {
-        setSelectedPaidHint(plan);
-        setBillingNotice(
-          `Para ativar o plano ${PLANS[plan].name}, realize o pagamento e informe abaixo o Código de Verificação de Pagamento recebido.`
-        );
-        return;
-      }
-      setBillingError(data.error || "Não foi possível iniciar o pagamento.");
-      return;
-    }
-    if (data.checkoutUrl) {
-      window.location.href = data.checkoutUrl;
-    }
+    // Se o plano atual for INFERIOR ao clicado → abre direto a tela de pagamento
+    router.push(`/pagamento?plan=${plan}&cycle=${billingCycle}`);
+  }
+
+  function confirmDowngradeToPayment() {
+    if (!downgradeConfirmPlan) return;
+    const target = downgradeConfirmPlan;
+    setDowngradeConfirmPlan(null);
+    router.push(`/pagamento?plan=${target}&cycle=${billingCycle}`);
   }
 
   async function handleRedeemActivationCode(e: React.FormEvent) {
@@ -272,7 +244,6 @@ export default function ConfiguracoesPage() {
         return;
       }
       setActivationCode("");
-      setSelectedPaidHint(null);
       await Promise.all([refreshAll(), loadSecurity()]);
       setBillingNotice(
         `Pagamento verificado! Plano ${data.planName} ativado com sucesso.`
@@ -429,20 +400,18 @@ export default function ConfiguracoesPage() {
                   className={`mt-4 w-full rounded-xl py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 ${
                     isCurrent || (me?.role !== "owner" && !me?.user.isSuperAdmin)
                       ? "bg-slate-200 text-slate-500 cursor-default"
-                      : pid === "free"
-                        ? "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      : PLAN_RANK[pid] < PLAN_RANK[(me?.subscription.plan as PlanId) ?? "free"]
+                        ? "border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 cursor-pointer"
                         : "bg-emerald-700 text-white hover:bg-emerald-800 cursor-pointer"
                   }`}
                 >
                   {isCurrent ? (
                     "Plano Ativo"
-                  ) : pid === "free" ? (
-                    "Mudar para Grátis"
-                  ) : hasPaymentGateway ? (
-                    `Pagar e Assinar ${p.name}`
+                  ) : PLAN_RANK[pid] < PLAN_RANK[(me?.subscription.plan as PlanId) ?? "free"] ? (
+                    `Regredir para ${p.name}`
                   ) : (
                     <>
-                      <Lock className="h-3.5 w-3.5" /> Assinar {p.name} (Verificação)
+                      <CreditCard className="h-3.5 w-3.5" /> Assinar {p.name}
                     </>
                   )}
                 </button>
@@ -451,15 +420,18 @@ export default function ConfiguracoesPage() {
           })}
         </div>
 
+        {/* Regra de vigência (30 dias) */}
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 flex items-start gap-2 text-xs text-amber-950">
+          <CalendarClock className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+          <p>
+            <strong>Regra de troca de plano:</strong> após adquirir um novo plano, o seu plano
+            antigo permanece ativo até o vencimento (<strong>30 dias após adquirido</strong>).
+          </p>
+        </div>
+
         {/* Verificação de Pagamento por Código Único */}
         {me?.role === "owner" || me?.user.isSuperAdmin ? (
-          <div
-            className={`rounded-xl border p-4 space-y-3 ${
-              selectedPaidHint
-                ? "border-emerald-400 bg-emerald-50/70 ring-1 ring-emerald-300"
-                : "border-slate-200 bg-slate-50/80"
-            }`}
-          >
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
             <div className="flex items-start gap-2.5">
               <TicketCheck className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />
               <div>
@@ -806,6 +778,68 @@ export default function ConfiguracoesPage() {
           </button>
         </div>
       </form>
+
+      {/* Modal de Confirmação de Regressão de Plano */}
+      {downgradeConfirmPlan && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-100 text-amber-700 shrink-0">
+                  <AlertTriangle className="h-5 w-5" />
+                </span>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Deseja regredir de plano?
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {me?.subscription.planName} → {PLANS[downgradeConfirmPlan].name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDowngradeConfirmPlan(null)}
+                className="cursor-pointer"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Você está atualmente em um plano superior (
+              <strong>{me?.subscription.planName}</strong>). Tem certeza que deseja regredir para o
+              plano <strong>{PLANS[downgradeConfirmPlan].name}</strong>?
+            </p>
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950 flex items-start gap-2">
+              <CalendarClock className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+              <p>
+                <strong>Aviso de vigência:</strong> após adquirir ou confirmar o novo plano, o seu{" "}
+                <strong>plano antigo permanece ativo até o vencimento</strong> (30 dias após ter
+                sido adquirido).
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDowngradeConfirmPlan(null)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={confirmDowngradeToPayment}
+                className="rounded-xl bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 cursor-pointer"
+              >
+                Sim, ir para pagamento
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
