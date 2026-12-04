@@ -61,10 +61,16 @@ export async function hashPassword(password: string): Promise<string> {
 
   // Fallback seguro (scrypt N=32768) se ambiente nao tiver Node 24+ argon2
   const derived = await new Promise<Buffer>((resolve, reject) => {
-    crypto.scrypt(password, salt, 32, { N: 32768, r: 8, p: 1 }, (err, key) => {
-      if (err) reject(err);
-      else resolve(key);
-    });
+    crypto.scrypt(
+      password,
+      salt,
+      32,
+      { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+      (err, key) => {
+        if (err) reject(err);
+        else resolve(key);
+      }
+    );
   });
   return `scrypt$N=32768,r=8,p=1$${salt.toString("base64")}$${derived.toString("base64")}`;
 }
@@ -111,10 +117,16 @@ export async function verifyPassword(password: string, storedHash: string): Prom
 
   if (algo === "scrypt") {
     const derived = await new Promise<Buffer>((resolve, reject) => {
-      crypto.scrypt(password, salt, expected.length, { N: 32768, r: 8, p: 1 }, (err, key) => {
-        if (err) reject(err);
-        else resolve(key);
-      });
+      crypto.scrypt(
+        password,
+        salt,
+        expected.length,
+        { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+        (err, key) => {
+          if (err) reject(err);
+          else resolve(key);
+        }
+      );
     });
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);

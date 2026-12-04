@@ -23,9 +23,22 @@ if (!globalForDb.__miaFinanceDb) {
   globalForDb.__miaFinanceDb = {};
 }
 
+function normalizeDatabaseUrl(raw: string | undefined): string {
+  if (!raw) return "";
+  const unquoted = raw.trim().replace(/^['"]|['"]$/g, "").trim();
+  if (!unquoted || unquoted.startsWith("pglite://")) return unquoted;
+  try {
+    const parsed = new URL(unquoted);
+    parsed.searchParams.delete("channel_binding");
+    return parsed.toString();
+  } catch {
+    return unquoted;
+  }
+}
+
 async function initializeDatabase(): Promise<AppDatabase> {
   const state = globalForDb.__miaFinanceDb!;
-  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const databaseUrl = normalizeDatabaseUrl(process.env.DATABASE_URL);
 
   if (databaseUrl && !databaseUrl.startsWith("pglite://")) {
     const pool = new Pool({
@@ -36,22 +49,35 @@ async function initializeDatabase(): Promise<AppDatabase> {
     state.pgPool = pool;
     const db = drizzlePg(pool, { schema });
 
-    // Bootstrap schema + RLS idempotently on first connect
-    await pool.query(BOOTSTRAP_DDL_SQL);
-    try {
-      await pool.query(RLS_POLICIES_SQL);
-    } catch {
-      // Some managed Postgres providers manage RLS via migrations
-    }
-    try {
-      await pool.query(APP_ROLE_SQL);
-      state.hasAppRole = true;
-    } catch {
+    // Skip heavy multi-statement DDL on cold starts when schema is already bootstrapped
+    const check = await pool.query<{ tbl: string | null }>(
+      "SELECT to_regclass('public.users') AS tbl"
+    );
+    if (!check.rows[0]?.tbl) {
+      await pool.query(BOOTSTRAP_DDL_SQL);
+      try {
+        await pool.query(RLS_POLICIES_SQL);
+      } catch {
+        // Some managed Postgres providers manage RLS via migrations
+      }
+      try {
+        await pool.query(APP_ROLE_SQL);
+        state.hasAppRole = true;
+      } catch {
+        state.hasAppRole = false;
+      }
+    } else {
       state.hasAppRole = false;
     }
 
     state.db = db;
     return db;
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "DATABASE_URL não configurada em produção. Configure a connection string do PostgreSQL (Neon/Supabase) nas variáveis de ambiente."
+    );
   }
 
   // Zero-config embedded PostgreSQL 16 (PGlite) persisted on server filesystem
@@ -79,7 +105,10 @@ export async function getDb(): Promise<AppDatabase> {
   const state = globalForDb.__miaFinanceDb!;
   if (state.db) return state.db;
   if (!state.initPromise) {
-    state.initPromise = initializeDatabase();
+    state.initPromise = initializeDatabase().catch((err) => {
+      state.initPromise = undefined;
+      throw err;
+    });
   }
   return state.initPromise;
 }
