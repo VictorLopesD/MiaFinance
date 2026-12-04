@@ -2,18 +2,22 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import crypto from "crypto";
 import { and, eq, gte } from "drizzle-orm";
-import { withWorkspaceRLS, transactions, recurringRules } from "@/db";
+import { withWorkspaceRLS, transactions, recurringRules, cards } from "@/db";
 import { getAuthContext } from "@/lib/security/session";
 import { verifyCsrfOrigin } from "@/lib/security/csrf";
 import { assertWritableSubscription } from "@/lib/billing/plans";
 import { encryptSensitive } from "@/lib/security/crypto";
-import { buildInstallmentSchedule } from "@/lib/finance/installments";
+import {
+  buildInstallmentSchedule,
+  computeCardBillingCycle,
+} from "@/lib/finance/installments";
+import { buildDueDateForMonth, todayYYYYMMDD } from "@/lib/utils";
 
 const createTxSchema = z.object({
   description: z.string().trim().min(1, "Informe a descrição.").max(140),
   type: z.enum(["expense", "income", "third_party_receivable", "third_party_payable"]),
   amountCents: z.number().int().min(1, "Valor deve ser maior que zero.").max(1_000_000_000),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   referenceMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
   paymentMethod: z
@@ -50,12 +54,84 @@ export async function POST(request: Request) {
   }
 
   const d = parsed.data;
-  const startMonth = d.referenceMonth || d.date.slice(0, 7);
-  const dayOfMonth = Number(d.date.slice(8, 10)) || 10;
-  const dueDay = d.dueDate ? Number(d.dueDate.slice(8, 10)) : dayOfMonth;
+  if (d.paymentMethod === "credit_card" && !d.cardId) {
+    return NextResponse.json(
+      { error: "Selecione um cartão ativo para lançamentos no cartão de crédito." },
+      { status: 400 }
+    );
+  }
+
   const notesEnc = d.notes ? encryptSensitive(d.notes) : null;
 
-  const created = await withWorkspaceRLS(auth.workspace.id, async (tx) => {
+  const result = await withWorkspaceRLS(auth.workspace.id, async (tx) => {
+    if (d.paymentMethod === "credit_card" && d.cardId) {
+      const [card] = await tx
+        .select()
+        .from(cards)
+        .where(and(eq(cards.id, d.cardId), eq(cards.workspaceId, auth.workspace.id)))
+        .limit(1);
+
+      if (!card) {
+        return { error: "Cartão não encontrado.", status: 404 as const };
+      }
+
+      const cardCycle = computeCardBillingCycle({
+        referenceDate: d.date || todayYYYYMMDD(),
+        closingDay: card.closingDay,
+        dueDay: card.dueDay,
+      });
+
+      const startMonth = d.referenceMonth || cardCycle.referenceMonth;
+      const groupId = d.installments > 1 ? crypto.randomUUID() : null;
+      const schedule = buildInstallmentSchedule({
+        baseDescription: d.description,
+        totalAmountCents: d.amountCents,
+        installmentsCount: d.installments,
+        startMonth,
+        dayOfMonth: card.dueDay,
+        dueDay: card.dueDay,
+      });
+
+      const rows = await tx
+        .insert(transactions)
+        .values(
+          schedule.map((item, idx) => ({
+            workspaceId: auth.workspace.id,
+            createdBy: auth.user.id,
+            responsibleTagId: d.responsibleTagId ?? null,
+            type: d.type,
+            categoryId: d.categoryId ?? null,
+            cardId: card.id,
+            description: item.description,
+            notesEnc,
+            amountCents: item.amountCents,
+            date: item.dueDate,
+            referenceMonth: item.referenceMonth,
+            dueDate: item.dueDate,
+            paymentMethod: "credit_card",
+            status: idx === 0 ? d.status : "pending",
+            paidAmountCents: idx === 0 && d.status === "paid" ? item.amountCents : null,
+            paidAt: idx === 0 && d.status === "paid" ? new Date() : null,
+            installmentGroupId: groupId,
+            installmentNumber: d.installments > 1 ? item.installmentNumber : null,
+            installmentTotal: d.installments > 1 ? item.installmentTotal : null,
+            thirdPartyPerson: d.thirdPartyPerson ?? null,
+            deductFromCardId: d.deductFromCardId ?? null,
+            isInternalTransfer: d.isInternalTransfer,
+            dataSource: "manual",
+          }))
+        )
+        .returning({ id: transactions.id });
+
+      return { ids: rows.map((r) => r.id) };
+    }
+
+    const effectiveDueDate = d.dueDate || d.date || todayYYYYMMDD();
+    const effectiveDate = d.date || effectiveDueDate;
+    const startMonth = d.referenceMonth || effectiveDueDate.slice(0, 7);
+    const dueDay = Number(effectiveDueDate.slice(8, 10)) || 10;
+    const dayOfMonth = Number(effectiveDate.slice(8, 10)) || dueDay;
+
     if (d.makeRecurring && d.installments === 1 && (d.type === "expense" || d.type === "income")) {
       const [rule] = await tx
         .insert(recurringRules)
@@ -64,7 +140,7 @@ export async function POST(request: Request) {
           title: d.description,
           type: d.type,
           categoryId: d.categoryId ?? null,
-          paymentMethod: d.paymentMethod === "credit_card" ? "pix" : d.paymentMethod,
+          paymentMethod: d.paymentMethod,
           defaultAmountCents: d.amountCents,
           defaultDueDay: dueDay,
           responsibleTagId: d.responsibleTagId ?? null,
@@ -86,10 +162,10 @@ export async function POST(request: Request) {
           description: d.description,
           notesEnc,
           amountCents: d.amountCents,
-          date: d.date,
+          date: effectiveDate,
           referenceMonth: startMonth,
-          dueDate: d.dueDate || d.date,
-          paymentMethod: d.paymentMethod === "credit_card" ? "pix" : d.paymentMethod,
+          dueDate: effectiveDueDate,
+          paymentMethod: d.paymentMethod,
           status: d.status,
           paidAmountCents: d.status === "paid" ? d.amountCents : null,
           paidAt: d.status === "paid" ? new Date() : null,
@@ -98,7 +174,7 @@ export async function POST(request: Request) {
         })
         .returning({ id: transactions.id });
 
-      return [row.id];
+      return { ids: [row.id] };
     }
 
     const groupId = d.installments > 1 ? crypto.randomUUID() : null;
@@ -120,13 +196,13 @@ export async function POST(request: Request) {
           responsibleTagId: d.responsibleTagId ?? null,
           type: d.type,
           categoryId: d.categoryId ?? null,
-          cardId: d.paymentMethod === "credit_card" ? d.cardId ?? null : null,
+          cardId: null,
           description: item.description,
           notesEnc,
           amountCents: item.amountCents,
-          date: idx === 0 ? d.date : item.date,
+          date: idx === 0 ? effectiveDate : item.date,
           referenceMonth: item.referenceMonth,
-          dueDate: idx === 0 ? d.dueDate || d.date : item.dueDate,
+          dueDate: idx === 0 ? effectiveDueDate : item.dueDate,
           paymentMethod: d.paymentMethod,
           status: idx === 0 ? d.status : "pending",
           paidAmountCents: idx === 0 && d.status === "paid" ? item.amountCents : null,
@@ -142,10 +218,14 @@ export async function POST(request: Request) {
       )
       .returning({ id: transactions.id });
 
-    return rows.map((r) => r.id);
+    return { ids: rows.map((r) => r.id) };
   });
 
-  return NextResponse.json({ ok: true, ids: created }, { status: 201 });
+  if ("error" in result) {
+    return NextResponse.json({ error: result.error }, { status: result.status });
+  }
+
+  return NextResponse.json({ ok: true, ids: result.ids }, { status: 201 });
 }
 
 const patchTxSchema = z.object({
@@ -156,6 +236,7 @@ const patchTxSchema = z.object({
   amountCents: z.number().int().min(1).max(1_000_000_000).optional(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  referenceMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
   paymentMethod: z
     .enum(["pix", "debit", "boleto", "cash", "transfer", "credit_card"])
     .optional(),
@@ -191,32 +272,85 @@ export async function PATCH(request: Request) {
 
   const d = parsed.data;
 
-  const ok = await withWorkspaceRLS(auth.workspace.id, async (tx) => {
+  const result = await withWorkspaceRLS(auth.workspace.id, async (tx) => {
     const [existing] = await tx
       .select()
       .from(transactions)
       .where(and(eq(transactions.id, d.id), eq(transactions.workspaceId, auth.workspace.id)))
       .limit(1);
 
-    if (!existing) return false;
+    if (!existing) return { error: "Lançamento não encontrado.", status: 404 as const };
 
     const updateFields: Partial<typeof transactions.$inferInsert> = {};
     if (d.description !== undefined) updateFields.description = d.description;
     if (d.type !== undefined) updateFields.type = d.type;
     if (d.amountCents !== undefined) updateFields.amountCents = d.amountCents;
-    if (d.date !== undefined) {
-      updateFields.date = d.date;
-      updateFields.referenceMonth = d.date.slice(0, 7);
-    }
-    if (d.dueDate !== undefined) updateFields.dueDate = d.dueDate;
     if (d.paymentMethod !== undefined) updateFields.paymentMethod = d.paymentMethod;
     if (d.categoryId !== undefined) updateFields.categoryId = d.categoryId;
-    if (d.cardId !== undefined) updateFields.cardId = d.cardId;
     if (d.responsibleTagId !== undefined) updateFields.responsibleTagId = d.responsibleTagId;
     if (d.thirdPartyPerson !== undefined) updateFields.thirdPartyPerson = d.thirdPartyPerson;
     if (d.deductFromCardId !== undefined) updateFields.deductFromCardId = d.deductFromCardId;
     if (d.isInternalTransfer !== undefined) updateFields.isInternalTransfer = d.isInternalTransfer;
     if (d.notes !== undefined) updateFields.notesEnc = d.notes ? encryptSensitive(d.notes) : null;
+
+    const effectivePaymentMethod = d.paymentMethod ?? existing.paymentMethod;
+    const effectiveCardId = d.cardId !== undefined ? d.cardId : existing.cardId;
+
+    if (effectivePaymentMethod === "credit_card") {
+      if (!effectiveCardId) {
+        return {
+          error: "Selecione um cartão ativo para lançamentos no cartão de crédito.",
+          status: 400 as const,
+        };
+      }
+      const [card] = await tx
+        .select()
+        .from(cards)
+        .where(and(eq(cards.id, effectiveCardId), eq(cards.workspaceId, auth.workspace.id)))
+        .limit(1);
+
+      if (!card) {
+        return { error: "Cartão não encontrado.", status: 404 as const };
+      }
+
+      const switchedToCardOrOtherCard =
+        (d.paymentMethod === "credit_card" && existing.paymentMethod !== "credit_card") ||
+        (d.cardId !== undefined && d.cardId !== existing.cardId);
+
+      const targetRefMonth =
+        d.referenceMonth ??
+        (switchedToCardOrOtherCard
+          ? computeCardBillingCycle({
+              referenceDate: d.date || existing.date || todayYYYYMMDD(),
+              closingDay: card.closingDay,
+              dueDay: card.dueDay,
+            }).referenceMonth
+          : existing.referenceMonth);
+
+      const cardDueDate = buildDueDateForMonth(targetRefMonth, card.dueDay);
+
+      updateFields.cardId = card.id;
+      updateFields.referenceMonth = targetRefMonth;
+      updateFields.dueDate = cardDueDate;
+      if (d.date !== undefined) {
+        updateFields.date = d.date;
+      } else if (switchedToCardOrOtherCard || d.referenceMonth !== undefined) {
+        updateFields.date = cardDueDate;
+      }
+    } else {
+      if (d.paymentMethod !== undefined) {
+        updateFields.cardId = null;
+      } else if (d.cardId !== undefined) {
+        updateFields.cardId = d.cardId;
+      }
+      if (d.date !== undefined) updateFields.date = d.date;
+      if (d.dueDate !== undefined) updateFields.dueDate = d.dueDate;
+      if (d.referenceMonth !== undefined) {
+        updateFields.referenceMonth = d.referenceMonth;
+      } else if (d.date !== undefined) {
+        updateFields.referenceMonth = d.date.slice(0, 7);
+      }
+    }
 
     if (d.status !== undefined) {
       updateFields.status = d.status;
@@ -290,7 +424,7 @@ export async function PATCH(request: Request) {
         .update(transactions)
         .set(updateFields)
         .where(and(eq(transactions.id, d.id), eq(transactions.workspaceId, auth.workspace.id)));
-      return true;
+      return { ok: true as const };
     }
 
     await tx
@@ -298,11 +432,11 @@ export async function PATCH(request: Request) {
       .set(updateFields)
       .where(and(eq(transactions.id, d.id), eq(transactions.workspaceId, auth.workspace.id)));
 
-    return true;
+    return { ok: true as const };
   });
 
-  if (!ok) {
-    return NextResponse.json({ error: "Lançamento não encontrado." }, { status: 404 });
+  if ("error" in result) {
+    return NextResponse.json({ error: result.error }, { status: result.status });
   }
 
   return NextResponse.json({ ok: true });

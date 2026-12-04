@@ -1,6 +1,33 @@
 import { addMonths, buildDueDateForMonth } from "@/lib/utils";
 
 /**
+ * Calcula o mes de referencia (YYYY-MM) e a data de vencimento (YYYY-MM-DD)
+ * da fatura de um cartao com base na data de compra/referencia, dia de fechamento e dia de vencimento.
+ *
+ * - Se o dia da compra for >= dia de fechamento do mes, entra no ciclo do mes seguinte.
+ * - Se o dia de vencimento for < dia de fechamento (ex.: fecha dia 25, vence dia 5),
+ *   a fatura que fecha em M vence no mes M+1.
+ */
+export function computeCardBillingCycle(params: {
+  referenceDate: string; // YYYY-MM-DD
+  closingDay: number;
+  dueDay: number;
+}): { referenceMonth: string; dueDate: string } {
+  const baseMonth = params.referenceDate.slice(0, 7);
+  const [yStr, mStr] = baseMonth.split("-");
+  const lastDayOfBaseMonth = new Date(Number(yStr), Number(mStr), 0).getDate();
+  const effectiveClosingDay = Math.min(Math.max(1, params.closingDay), lastDayOfBaseMonth);
+  const day = Number(params.referenceDate.slice(8, 10)) || 1;
+
+  const closingMonth = day >= effectiveClosingDay ? addMonths(baseMonth, 1) : baseMonth;
+  const referenceMonth =
+    params.dueDay < params.closingDay ? addMonths(closingMonth, 1) : closingMonth;
+  const dueDate = buildDueDateForMonth(referenceMonth, params.dueDay);
+
+  return { referenceMonth, dueDate };
+}
+
+/**
  * Divide um valor total em centavos em N parcelas (1x a 24x),
  * ajustando eventual diferenca de centavos na ultima parcela.
  */

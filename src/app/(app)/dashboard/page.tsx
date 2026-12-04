@@ -537,6 +537,7 @@ export default function DashboardPage() {
                     amountCents: tx.amountCents,
                     date: tx.date,
                     dueDate: tx.dueDate,
+                    referenceMonth: tx.referenceMonth,
                     paymentMethod: tx.paymentMethod as "pix",
                     categoryId: tx.categoryId,
                     cardId: tx.cardId,

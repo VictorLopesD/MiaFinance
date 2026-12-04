@@ -81,6 +81,7 @@ export interface TransactionPrefill {
   amountCents?: number;
   date?: string;
   dueDate?: string | null;
+  referenceMonth?: string;
   paymentMethod?: "pix" | "debit" | "boleto" | "cash" | "transfer" | "credit_card";
   categoryId?: string | null;
   cardId?: string | null;

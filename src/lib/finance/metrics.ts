@@ -128,6 +128,7 @@ export interface MonthlyOverviewResult {
     amountCents: number;
     date: string;
     dueDate: string | null;
+    referenceMonth: string;
     paymentMethod: string;
     status: string;
     computedStatus: "paid" | "pending" | "overdue" | "due_today";
@@ -707,6 +708,7 @@ export async function getMonthlyOverview(params: {
         amountCents: t.amountCents,
         date: t.date,
         dueDate: t.dueDate,
+        referenceMonth: t.referenceMonth,
         paymentMethod: t.paymentMethod,
         status: t.status,
         computedStatus: computeDisplayStatus(t.status, t.dueDate || t.date),
