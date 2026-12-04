@@ -458,3 +458,29 @@ export const webhookEvents = pgTable(
   },
   (table) => [uniqueIndex("webhook_events_provider_ext_unique").on(table.provider, table.externalEventId)]
 );
+
+export const planActivationCodes = pgTable(
+  "plan_activation_codes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    codeHash: text("code_hash").notNull(),
+    codePrefix: text("code_prefix").notNull(),
+    plan: text("plan").notNull(), // 'essential' | 'pro'
+    billingCycle: text("billing_cycle").notNull().default("monthly"), // 'monthly' | 'yearly'
+    durationDays: integer("duration_days").notNull().default(30),
+    targetEmail: text("target_email"),
+    paymentReference: text("payment_reference"),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    usedByUserId: uuid("used_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    usedByWorkspaceId: uuid("used_by_workspace_id").references(() => workspaces.id, {
+      onDelete: "set null",
+    }),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("plan_activation_codes_hash_unique").on(table.codeHash),
+    index("plan_activation_codes_created_idx").on(table.createdAt),
+  ]
+);

@@ -14,6 +14,8 @@ import {
   History,
   Search,
   X,
+  TicketCheck,
+  Copy,
 } from "lucide-react";
 import { useApp } from "@/components/providers/AppProvider";
 
@@ -52,6 +54,19 @@ interface AdminData {
     activeCount: number;
   };
   workspaces: AdminWorkspace[];
+  activationCodes: Array<{
+    id: string;
+    codePrefix: string;
+    plan: "essential" | "pro";
+    billingCycle: "monthly" | "yearly";
+    durationDays: number;
+    targetEmail: string | null;
+    paymentReference: string | null;
+    usedAt: string | null;
+    usedByWorkspaceId: string | null;
+    expiresAt: string;
+    createdAt: string;
+  }>;
   auditLogs: Array<{
     id: string;
     eventType: string;
@@ -81,6 +96,16 @@ export default function AdminPage() {
   const [cPlan, setCPlan] = useState<"free" | "essential" | "pro">("pro");
   const [cMode, setCMode] = useState<"individual" | "shared">("shared");
   const [cDays, setCDays] = useState("90");
+
+  // Modal Gerar Código de Verificação de Pagamento
+  const [codeModalOpen, setCodeModalOpen] = useState(false);
+  const [codePlan, setCodePlan] = useState<"essential" | "pro">("pro");
+  const [codeCycle, setCodeCycle] = useState<"monthly" | "yearly">("monthly");
+  const [codeDays, setCodeDays] = useState("30");
+  const [codeExpiresDays, setCodeExpiresDays] = useState("7");
+  const [codeTargetEmail, setCodeTargetEmail] = useState("");
+  const [codePaymentRef, setCodePaymentRef] = useState("");
+  const [generatedCode, setGeneratedCode] = useState<string | null>(null);
 
   async function loadAdmin() {
     setError("");
@@ -206,6 +231,46 @@ export default function AdminPage() {
     }
   }
 
+  async function handleGenerateActivationCode(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await fetch("/api/admin", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "generate_activation_code",
+        plan: codePlan,
+        billingCycle: codeCycle,
+        durationDays: Number(codeDays) || (codeCycle === "yearly" ? 365 : 30),
+        expiresInDays: Number(codeExpiresDays) || 7,
+        targetEmail: codeTargetEmail.trim(),
+        paymentReference: codePaymentRef.trim(),
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      showToast(json.error || "Erro ao gerar código.");
+      return;
+    }
+    setGeneratedCode(json.code);
+    setCodeTargetEmail("");
+    setCodePaymentRef("");
+    await loadAdmin();
+    showToast("Código de verificação de pagamento gerado!");
+  }
+
+  async function revokeActivationCode(codeId: string) {
+    if (!window.confirm("Revogar este código de pagamento não utilizado?")) return;
+    const res = await fetch("/api/admin", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "revoke_activation_code", codeId }),
+    });
+    if (res.ok) {
+      await loadAdmin();
+      showToast("Código revogado.");
+    }
+  }
+
   const filteredWorkspaces = (data?.workspaces ?? []).filter((ws) => {
     if (planFilter !== "all" && ws.subscription?.plan !== planFilter) return false;
     if (query.trim()) {
@@ -232,13 +297,25 @@ export default function AdminPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setCreateOpen(true)}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800 cursor-pointer"
-        >
-          <Plus className="h-4 w-4" /> Criar Nova Conta
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setGeneratedCode(null);
+              setCodeModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+          >
+            <TicketCheck className="h-4 w-4 text-emerald-400" /> Gerar Código de Pagamento
+          </button>
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800 cursor-pointer"
+          >
+            <Plus className="h-4 w-4" /> Criar Nova Conta
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -451,6 +528,91 @@ export default function AdminPage() {
         })}
       </div>
 
+      {/* Códigos de Verificação de Pagamento */}
+      {data && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <TicketCheck className="h-4 w-4 text-emerald-700" /> Códigos de Verificação de
+                Pagamento
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                Usuários só conseguem ativar Essencial/Pro após pagamento confirmado (webhook ou
+                código único emitido aqui).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setGeneratedCode(null);
+                setCodeModalOpen(true);
+              }}
+              className="rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 cursor-pointer"
+            >
+              + Novo Código
+            </button>
+          </div>
+
+          {(data.activationCodes ?? []).length === 0 ? (
+            <p className="text-xs text-slate-400">
+              Nenhum código emitido ainda. Clique em &ldquo;Gerar Código de Pagamento&rdquo; após
+              confirmar um pagamento.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto text-xs">
+              {(data.activationCodes ?? []).map((c) => {
+                const isUsed = Boolean(c.usedAt);
+                const isExpired = !isUsed && new Date(c.expiresAt).getTime() <= Date.now();
+                return (
+                  <div
+                    key={c.id}
+                    className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-slate-800">{c.codePrefix}</span>
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800 uppercase">
+                          {c.plan} · {c.durationDays}d
+                        </span>
+                        {isUsed ? (
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                            Usado
+                          </span>
+                        ) : isExpired ? (
+                          <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-700">
+                            Expirado
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                            Disponível
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        {c.targetEmail ? `Restrito a: ${c.targetEmail}` : "Qualquer e-mail"}
+                        {c.paymentReference ? ` · Ref: ${c.paymentReference}` : ""}
+                        {" · "}Validade do código:{" "}
+                        {new Date(c.expiresAt).toLocaleDateString("pt-BR")}
+                      </p>
+                    </div>
+                    {!isUsed && (
+                      <button
+                        type="button"
+                        onClick={() => revokeActivationCode(c.id)}
+                        className="rounded-lg border border-rose-200 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer"
+                      >
+                        Revogar
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Auditoria Global */}
       {data && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
@@ -509,6 +671,172 @@ export default function AdminPage() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal Gerar Código de Verificação de Pagamento */}
+      {codeModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <TicketCheck className="h-4 w-4 text-emerald-700" /> Código de Verificação de
+                Pagamento
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCodeModalOpen(false)}
+                className="cursor-pointer"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+
+            {generatedCode ? (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-600">
+                  Envie este código ao cliente após a confirmação do pagamento. Ele é exibido{" "}
+                  <strong>apenas uma vez</strong> e permite ativar o plano em{" "}
+                  <strong>Configurações → Gestão de Assinatura</strong>.
+                </p>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 flex items-center justify-between gap-2">
+                  <span className="font-mono text-sm font-extrabold text-emerald-950 tracking-wider">
+                    {generatedCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(generatedCode);
+                      showToast("Código copiado!");
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    <Copy className="h-3.5 w-3.5" /> Copiar
+                  </button>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGeneratedCode(null)}
+                    className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Gerar Outro
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCodeModalOpen(false)}
+                    className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleGenerateActivationCode} className="space-y-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[11px] font-semibold text-slate-600">Plano Pago</label>
+                    <select
+                      value={codePlan}
+                      onChange={(e) => setCodePlan(e.target.value as "essential" | "pro")}
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                    >
+                      <option value="essential">Essencial</option>
+                      <option value="pro">Pro (IA & Automação)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-semibold text-slate-600">Ciclo</label>
+                    <select
+                      value={codeCycle}
+                      onChange={(e) => {
+                        const v = e.target.value as "monthly" | "yearly";
+                        setCodeCycle(v);
+                        setCodeDays(v === "yearly" ? "365" : "30");
+                      }}
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                    >
+                      <option value="monthly">Mensal (30d)</option>
+                      <option value="yearly">Anual (365d)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[11px] font-semibold text-slate-600">
+                      Duração da assinatura (dias)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      required
+                      value={codeDays}
+                      onChange={(e) => setCodeDays(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-semibold text-slate-600">
+                      Validade p/ resgatar (dias)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={90}
+                      required
+                      value={codeExpiresDays}
+                      onChange={(e) => setCodeExpiresDays(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">
+                    Travar para e-mail do comprador (recomendado)
+                  </label>
+                  <input
+                    type="email"
+                    value={codeTargetEmail}
+                    onChange={(e) => setCodeTargetEmail(e.target.value)}
+                    placeholder="cliente@email.com (opcional)"
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">
+                    Referência do pagamento (Pix / Comprovante)
+                  </label>
+                  <input
+                    type="text"
+                    value={codePaymentRef}
+                    onChange={(e) => setCodePaymentRef(e.target.value)}
+                    placeholder="Ex: Pix 04/12 #E12345 (opcional)"
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setCodeModalOpen(false)}
+                    className="rounded-xl px-4 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-emerald-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Gerar Código Único
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       )}
 

@@ -4,8 +4,16 @@ import { PLANS, type PlanId } from "./plans";
 
 export interface CheckoutSessionResult {
   checkoutUrl: string;
-  provider: "asaas" | "stripe" | "sandbox";
+  provider: "asaas" | "stripe";
   message?: string;
+}
+
+export function hasConfiguredPaymentGateway(): boolean {
+  const preferred = (process.env.BILLING_PROVIDER || "asaas").toLowerCase();
+  if (preferred === "stripe") {
+    return Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+  }
+  return Boolean(process.env.ASAAS_API_KEY?.trim() || process.env.STRIPE_SECRET_KEY?.trim());
 }
 
 export async function createCheckoutSession(params: {
@@ -85,13 +93,9 @@ export async function createCheckoutSession(params: {
     }
   }
 
-  // Modo sandbox local (quando gateway externo ainda nao tem chave no .env)
-  return {
-    checkoutUrl: `${appUrl}/configuracoes?billing=sandbox&plan=${params.plan}&cycle=${params.billingCycle}`,
-    provider: "sandbox",
-    message:
-      "Gateway de pagamento em modo sandbox (nenhuma chave ASAAS_API_KEY/STRIPE_SECRET_KEY configurada no .env).",
-  };
+  throw new Error(
+    "Gateway de pagamento automático não configurado ou indisponível no momento. Utilize um código de verificação de pagamento."
+  );
 }
 
 /**

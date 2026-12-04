@@ -299,6 +299,25 @@ CREATE TABLE IF NOT EXISTS webhook_events (
   processed_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS webhook_events_provider_ext_unique ON webhook_events (provider, external_event_id);
+
+CREATE TABLE IF NOT EXISTS plan_activation_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  code_hash text NOT NULL,
+  code_prefix text NOT NULL,
+  plan text NOT NULL,
+  billing_cycle text NOT NULL DEFAULT 'monthly',
+  duration_days integer NOT NULL DEFAULT 30,
+  target_email text,
+  payment_reference text,
+  created_by uuid REFERENCES users(id) ON DELETE SET NULL,
+  used_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+  used_by_workspace_id uuid REFERENCES workspaces(id) ON DELETE SET NULL,
+  used_at timestamptz,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS plan_activation_codes_hash_unique ON plan_activation_codes (code_hash);
+CREATE INDEX IF NOT EXISTS plan_activation_codes_created_idx ON plan_activation_codes (created_at);
 `;
 
 export const RLS_POLICIES_SQL = `

@@ -21,6 +21,8 @@ export type AuditEventType =
   | "import_confirmed"
   | "export_generated"
   | "plan_changed"
+  | "plan_activated_by_code"
+  | "plan_code_failed"
   | "account_deleted"
   | "admin_action";
 

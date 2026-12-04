@@ -51,7 +51,7 @@ async function initializeDatabase(): Promise<AppDatabase> {
 
     // Skip heavy multi-statement DDL on cold starts when schema is already bootstrapped
     const check = await pool.query<{ tbl: string | null }>(
-      "SELECT to_regclass('public.users') AS tbl"
+      "SELECT to_regclass('public.plan_activation_codes') AS tbl"
     );
     if (!check.rows[0]?.tbl) {
       await pool.query(BOOTSTRAP_DDL_SQL);

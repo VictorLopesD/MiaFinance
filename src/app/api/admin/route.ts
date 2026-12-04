@@ -1,6 +1,7 @@
+import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import {
   getDb,
   users,
@@ -9,9 +10,11 @@ import {
   subscriptions,
   sessions,
   auditLogs,
+  planActivationCodes,
 } from "@/db";
 import { getAuthContext } from "@/lib/security/session";
 import { verifyCsrfOrigin } from "@/lib/security/csrf";
+import { sha256Hex } from "@/lib/security/crypto";
 import { hashPassword, strongPasswordSchema } from "@/lib/security/password";
 import { recordAuditLog } from "@/lib/security/audit";
 import { provisionWorkspaceDefaults } from "@/lib/finance/workspace-setup";
@@ -38,23 +41,41 @@ export async function GET() {
   if ("error" in check) return check.error;
 
   const db = await getDb();
-  const [allUsers, allWorkspaces, allMembers, allSubs, recentAudits] = await Promise.all([
-    db
-      .select({
-        id: users.id,
-        name: users.name,
-        email: users.email,
-        isSuperAdmin: users.isSuperAdmin,
-        totpEnabled: users.totpEnabled,
-        createdAt: users.createdAt,
-      })
-      .from(users)
-      .orderBy(desc(users.createdAt)),
-    db.select().from(workspaces).orderBy(desc(workspaces.createdAt)),
-    db.select().from(workspaceMembers),
-    db.select().from(subscriptions),
-    db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(50),
-  ]);
+  const [allUsers, allWorkspaces, allMembers, allSubs, recentAudits, recentCodes] =
+    await Promise.all([
+      db
+        .select({
+          id: users.id,
+          name: users.name,
+          email: users.email,
+          isSuperAdmin: users.isSuperAdmin,
+          totpEnabled: users.totpEnabled,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+        .orderBy(desc(users.createdAt)),
+      db.select().from(workspaces).orderBy(desc(workspaces.createdAt)),
+      db.select().from(workspaceMembers),
+      db.select().from(subscriptions),
+      db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(50),
+      db
+        .select({
+          id: planActivationCodes.id,
+          codePrefix: planActivationCodes.codePrefix,
+          plan: planActivationCodes.plan,
+          billingCycle: planActivationCodes.billingCycle,
+          durationDays: planActivationCodes.durationDays,
+          targetEmail: planActivationCodes.targetEmail,
+          paymentReference: planActivationCodes.paymentReference,
+          usedAt: planActivationCodes.usedAt,
+          usedByWorkspaceId: planActivationCodes.usedByWorkspaceId,
+          expiresAt: planActivationCodes.expiresAt,
+          createdAt: planActivationCodes.createdAt,
+        })
+        .from(planActivationCodes)
+        .orderBy(desc(planActivationCodes.createdAt))
+        .limit(30),
+    ]);
 
   const userMap = new Map(allUsers.map((u) => [u.id, u]));
   const subByWs = new Map(allSubs.map((s) => [s.workspaceId, s]));
@@ -109,6 +130,7 @@ export async function GET() {
     activeWorkspaceId: check.auth.workspace.id,
     stats,
     workspaces: workspaceList,
+    activationCodes: recentCodes,
     auditLogs: recentAudits,
   });
 }
@@ -140,6 +162,19 @@ const patchSchema = z.discriminatedUnion("action", [
     mode: z.enum(["individual", "shared"]),
     durationDays: z.number().int().min(1).max(3650).default(90),
     isSuperAdmin: z.boolean().default(false),
+  }),
+  z.object({
+    action: z.literal("generate_activation_code"),
+    plan: z.enum(["essential", "pro"]),
+    billingCycle: z.enum(["monthly", "yearly"]).default("monthly"),
+    durationDays: z.number().int().min(1).max(3650).default(30),
+    expiresInDays: z.number().int().min(1).max(90).default(7),
+    targetEmail: z.string().trim().toLowerCase().email().optional().or(z.literal("")),
+    paymentReference: z.string().trim().max(120).optional(),
+  }),
+  z.object({
+    action: z.literal("revoke_activation_code"),
+    codeId: z.string().uuid(),
   }),
 ]);
 
@@ -301,6 +336,84 @@ export async function PATCH(request: Request) {
     });
 
     return NextResponse.json({ ok: true, workspaceId: ws.id }, { status: 201 });
+  }
+
+  if (d.action === "generate_activation_code") {
+    const rawHex = crypto.randomBytes(6).toString("hex").toUpperCase();
+    const tag = d.plan === "pro" ? "PRO" : "ESS";
+    const plainCode = `MIA-${tag}-${rawHex.slice(0, 4)}-${rawHex.slice(4, 8)}-${rawHex.slice(8, 12)}`;
+    const codeHash = sha256Hex(plainCode);
+    const codePrefix = `MIA-${tag}-${rawHex.slice(0, 4)}-****-****`;
+    const expiresAt = new Date(Date.now() + d.expiresInDays * 24 * 60 * 60 * 1000);
+    const targetEmail = d.targetEmail?.trim() ? d.targetEmail.trim().toLowerCase() : null;
+    const paymentReference = d.paymentReference?.trim() || null;
+
+    const [created] = await db
+      .insert(planActivationCodes)
+      .values({
+        codeHash,
+        codePrefix,
+        plan: d.plan,
+        billingCycle: d.billingCycle,
+        durationDays: d.durationDays,
+        targetEmail,
+        paymentReference,
+        createdBy: check.auth.user.id,
+        expiresAt,
+      })
+      .returning({ id: planActivationCodes.id });
+
+    await recordAuditLog({
+      eventType: "admin_action",
+      userId: check.auth.user.id,
+      request,
+      metadata: {
+        action: "generate_activation_code",
+        codePrefix,
+        plan: d.plan,
+        billingCycle: d.billingCycle,
+        durationDays: d.durationDays,
+        targetEmail,
+        paymentReference,
+      },
+    });
+
+    return NextResponse.json(
+      {
+        ok: true,
+        id: created.id,
+        code: plainCode,
+        plan: d.plan,
+        billingCycle: d.billingCycle,
+        durationDays: d.durationDays,
+        targetEmail,
+        expiresAt: expiresAt.toISOString(),
+      },
+      { status: 201 }
+    );
+  }
+
+  if (d.action === "revoke_activation_code") {
+    const deleted = await db
+      .delete(planActivationCodes)
+      .where(and(eq(planActivationCodes.id, d.codeId), isNull(planActivationCodes.usedAt)))
+      .returning({ id: planActivationCodes.id, codePrefix: planActivationCodes.codePrefix });
+
+    if (deleted.length === 0) {
+      return NextResponse.json(
+        { error: "Código não encontrado ou já utilizado." },
+        { status: 404 }
+      );
+    }
+
+    await recordAuditLog({
+      eventType: "admin_action",
+      userId: check.auth.user.id,
+      request,
+      metadata: { action: "revoke_activation_code", codePrefix: deleted[0].codePrefix },
+    });
+
+    return NextResponse.json({ ok: true });
   }
 
   return NextResponse.json({ error: "Ação inválida." }, { status: 400 });
